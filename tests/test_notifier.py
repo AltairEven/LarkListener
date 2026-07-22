@@ -885,3 +885,92 @@ def test_same_chat_splits_into_at_me_and_special_rows():
         ("at_me", "oc_vip"), ("special", "oc_vip")]
     # 两行各自只含本类别消息
     assert [c["count"] for c in convs] == [1, 1]
+
+
+# --- 关键词行吸收（同一会话不再 @我 / 关键词 各占一行） ---
+
+
+def test_keyword_group_absorbed_into_at_me_row():
+    """同群既有 @我 又有关键词命中时只渲染一行（@我 行）：关键词消息并入，
+    命中词提示挂到该行。此前两行共享同一段 AI 摘要，读起来就是重复。"""
+    messages = {cat: [] for cat in MessageCategory}
+    messages[MessageCategory.AT_ME] = [
+        _make_msg("m1", "oc_g", "ou_a", "甲", "@你 看下", chat_name="W3群")]
+    messages[MessageCategory.KEYWORD] = [
+        _make_msg("m2", "oc_g", "ou_b", "乙", "SDK 又挂了", chat_name="W3群",
+                  matched_keyword="SDK", create_time="1716796900")]
+    convs = build_summary_response(messages, {}, "15:00", "15:30", MY_USER_ID)["data"]["conversations"]
+    assert [(c["category"], c["chat_id"]) for c in convs] == [("at_me", "oc_g")]
+    assert convs[0]["count"] == 2
+    assert convs[0]["matched_keyword"] == "SDK"
+
+
+def test_absorbed_keyword_shows_in_title():
+    """被吸收后命中词仍要可见：标题带「（命中：SDK）」，卡片与 Markdown 同源。"""
+    messages = {cat: [] for cat in MessageCategory}
+    messages[MessageCategory.AT_ME] = [
+        _make_msg("m1", "oc_g", "ou_a", "甲", "@你 看下", chat_name="W3群")]
+    messages[MessageCategory.KEYWORD] = [
+        _make_msg("m2", "oc_g", "ou_b", "乙", "SDK 又挂了", chat_name="W3群",
+                  matched_keyword="SDK", create_time="1716796900")]
+    resp = build_summary_response(messages, {}, "15:00", "15:30", MY_USER_ID)
+    card = build_summary_card(resp)
+    assert len(card["body"]["elements"]) == 1          # 只剩 @我 一张表
+    assert "（命中：SDK）" in card["body"]["elements"][0]["rows"][0]["conv"]
+    assert "（命中：SDK）" in build_summary_text(resp)
+
+
+def test_keyword_group_absorbed_into_special_row():
+    messages = {cat: [] for cat in MessageCategory}
+    messages[MessageCategory.SPECIAL] = [
+        _make_msg("m1", "oc_vip", "ou_a", "甲", "闲聊", chat_name="VIP群")]
+    messages[MessageCategory.KEYWORD] = [
+        _make_msg("m2", "oc_vip", "ou_b", "乙", "支付异常", chat_name="VIP群",
+                  matched_keyword="支付", create_time="1716796900")]
+    convs = build_summary_response(messages, {}, "15:00", "15:30", MY_USER_ID)["data"]["conversations"]
+    assert [(c["category"], c["chat_id"]) for c in convs] == [("special", "oc_vip")]
+    assert convs[0]["count"] == 2
+
+
+def test_keyword_group_absorbed_into_p2p_row_keeps_partner_name():
+    """关键词搜索无 chat-type 过滤，会捞回已在 P2P 分类的同一私聊会话：
+    并入 P2P 行后标题仍须是对端名（p2p 会话没有群名可用）。"""
+    kw = _make_msg("m2", "oc_p", "ou_partner", "李四", "部署完成", matched_keyword="部署",
+                   create_time="1716796900")
+    kw["chat_type"] = "p2p"
+    messages = {cat: [] for cat in MessageCategory}
+    messages[MessageCategory.P2P] = [_make_msg("m1", "oc_p", "ou_partner", "李四", "在吗")]
+    messages[MessageCategory.KEYWORD] = [kw]
+    convs = build_summary_response(messages, {}, "15:00", "15:30", MY_USER_ID)["data"]["conversations"]
+    assert [(c["category"], c["chat_id"]) for c in convs] == [("p2p", "oc_p")]
+    assert convs[0]["title"] == "李四"
+    assert convs[0]["count"] == 2
+
+
+def test_keyword_row_kept_when_chat_has_no_other_category():
+    """只在关键词分类出现的会话照旧单列——吸收只针对跨分类重复。"""
+    messages = {cat: [] for cat in MessageCategory}
+    messages[MessageCategory.AT_ME] = [
+        _make_msg("m1", "oc_other", "ou_a", "甲", "@你", chat_name="别的群")]
+    messages[MessageCategory.KEYWORD] = [
+        _make_msg("m2", "oc_kw", "ou_b", "乙", "SDK 挂了", chat_name="KW群",
+                  matched_keyword="SDK")]
+    convs = build_summary_response(messages, {}, "15:00", "15:30", MY_USER_ID)["data"]["conversations"]
+    assert [(c["category"], c["chat_id"]) for c in convs] == [
+        ("at_me", "oc_other"), ("keyword", "oc_kw")]
+
+
+def test_absorbed_keyword_counted_once_in_desktop_notification():
+    """桌面通知按会话计数，同源于 _group_by_chat：吸收后不再多报一个关键词会话。"""
+    messages = {cat: [] for cat in MessageCategory}
+    messages[MessageCategory.AT_ME] = [
+        _make_msg("m1", "oc_g", "ou_a", "甲", "@你 看下", chat_name="W3群")]
+    messages[MessageCategory.KEYWORD] = [
+        _make_msg("m2", "oc_g", "ou_b", "乙", "SDK 又挂了", chat_name="W3群",
+                  matched_keyword="SDK", create_time="1716796900")]
+    notifier = Notifier(user_id=MY_USER_ID, bot_chat_id="oc_bot")
+    with patch("lark_listener.notifier.subprocess.run") as run:
+        notifier._send_macos_notification(messages)
+    body = " ".join(run.call_args[0][0])
+    assert "1个@我" in body
+    assert "关键词命中" not in body

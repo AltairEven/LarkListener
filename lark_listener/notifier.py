@@ -26,14 +26,55 @@ def _chat_link(chat_id: str) -> str:
     return f"https://applink.feishu.cn/client/chat/open?openChatId={chat_id}"
 
 
+# 关键词组的吸收目标，按归类优先级从高到低。同会话若已在其中任一分类出现，
+# 关键词行就并进最靠前的那个组。
+_KEYWORD_ABSORB_TARGETS = (
+    MessageCategory.P2P,
+    MessageCategory.AT_ME,
+    MessageCategory.AT_ALL,
+    MessageCategory.SPECIAL,
+)
+
+
+def _absorb_keyword_groups(groups: dict[tuple, dict]) -> None:
+    """把 KEYWORD 组并进同会话已有的更高优先级组（原地改 groups）。
+
+    消息级去重在 fetcher 就做了（seen_ids 按 message_id），跨分类重复的
+    从来不是同一条消息，而是同一个会话：@我 的那条进 at_me、同群别人命中
+    关键词的消息进 keyword，于是一个会话渲染两行——两行还共享同一段 AI
+    摘要（analysis 按 chat_id 一份），读起来就是原样重复。
+
+    只吸收 KEYWORD：@我 与 特别关注 的「两行」是 spec §1 用户确认的语义，
+    不在此处合并（见 test_same_chat_splits_into_at_me_and_special_rows）。"""
+    for key, kw_group in list(groups.items()):
+        cat_value, chat_id = key
+        if cat_value != MessageCategory.KEYWORD.value:
+            continue
+        target = next(
+            (groups[(c.value, chat_id)] for c in _KEYWORD_ABSORB_TARGETS
+             if (c.value, chat_id) in groups),
+            None,
+        )
+        if target is None:
+            continue  # 纯关键词会话：照旧单列
+        target["messages"].extend(kw_group["messages"])
+        # 命中词提示随消息一起搬到目标行，否则「为什么这个会话进汇总」的线索丢失。
+        if not target["matched_keyword"]:
+            target["matched_keyword"] = kw_group["matched_keyword"]
+        if target["category"] != MessageCategory.P2P and not target["chat_name"]:
+            target["chat_name"] = kw_group["chat_name"]
+        del groups[key]
+
+
 def _group_by_chat(
     categorized: dict[MessageCategory, list[dict[str, Any]]],
 ) -> dict[tuple[str, str], dict]:
-    """Group messages by (category, chat_id).
+    """Group messages by (category, chat_id), then absorb keyword rows.
 
     键含 category：同一个群可同时出现在 @我 行与特别关注行（spec §1，
     用户确认的「两行」语义）。同群多行共享同一段 AI 摘要（analysis 按
-    chat_id 一份）——这是按类别拆行的自然代价。"""
+    chat_id 一份）——这是按类别拆行的自然代价，也正是关键词行必须被
+    `_absorb_keyword_groups` 并掉的原因。"""
     groups: dict[tuple, dict] = {}
     for cat, msgs in categorized.items():
         for msg in msgs:
@@ -54,6 +95,7 @@ def _group_by_chat(
             # _conversation_row directly from the messages).
             if cat != MessageCategory.P2P and msg.get("chat_name"):
                 groups[key]["chat_name"] = msg["chat_name"]
+    _absorb_keyword_groups(groups)
     return groups
 
 
@@ -163,7 +205,9 @@ def _conversation_row(
         "link": _chat_link(chat_id) if chat_id != "unknown" else "",
         "urgency": ar.urgency if ar else "normal",
         "relevance": ar.relevance if ar else "medium",
-        "matched_keyword": group.get("matched_keyword", "") if cat == MessageCategory.KEYWORD else "",
+        # 任何类别都可能带命中词：关键词组被吸收进 @我/特别关注 等行后，
+        # 「（命中：xx）」提示要跟着搬过去（_absorb_keyword_groups）。
+        "matched_keyword": group.get("matched_keyword", ""),
         "summary": (ar.summary if ar and ar.summary else ""),
         "snippet": snippet,
         "count": len(group["messages"]),
@@ -219,7 +263,7 @@ def _title_md(c: dict[str, Any], icon: bool = True) -> str:
     """会话标题（加粗+命中提示，可选紧急图标）。卡片与 Markdown 回退共用。
     卡片定稿（2026-06-10 与用户逐版确认）会话列不带 emoji（icon=False），
     紧急只体现在类内排序；Markdown 回退保留 🔴（既有样式）。
-    matched_keyword 由 _conversation_row 保证仅 keyword 类别非空，无需再查类别。"""
+    matched_keyword 不限类别：关键词组被吸收后，@我/特别关注 等行也会带命中词。"""
     prefix = "🔴 " if icon and c["urgency"] == "urgent" else ""
     kw = f"（命中：{c['matched_keyword']}）" if c.get("matched_keyword") else ""
     return f"{prefix}**{c['title']}**{kw}"
