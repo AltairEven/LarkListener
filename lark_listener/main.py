@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 from lark_listener.analyzer import Analyzer, estimate_ai_seconds, format_duration
-from lark_listener.binaries import ensure_path, lark_cli, set_lark_profile
+from lark_listener.binaries import ensure_path, get_chat_name, lark_cli, set_lark_profile
 from lark_listener import config_editor, intent
 from lark_listener.chats import ChatRegistry
 from lark_listener.config import load_config, exclude_chat_id_set
@@ -38,10 +38,10 @@ _pending_change: Optional[dict] = None
 # 连续轮询出错达到此阈值即告警（见 _note_poll_error）。
 MAX_ERRORS = 3
 
-# 自动轮询关闭（poll_interval<=0）时手动「汇总」的窗口兜底（见 poll_once）：
-# 无 last_poll_time 基准则回溯 30 分钟；基准太旧则封顶 24 小时。
+# 自动轮询关闭（poll_interval<=0）时手动「汇总」无 last_poll_time 基准则回溯 30 分钟。
 MANUAL_LOOKBACK_SECONDS = 1800
-MANUAL_WINDOW_CAP_SECONDS = 86400
+# 从上次轮询算起的窗口封顶 24 小时（见 poll_once）；用户明确指定起点时不封顶。
+WINDOW_CAP_SECONDS = 86400
 
 # 自动轮询关闭时主循环的等待上限：config_cli 从另一进程改写 config.yaml 无法
 # 唤醒队列，必须定期醒来 reload 才能让「config set poll_interval 300」重新生效。
@@ -194,8 +194,8 @@ def _bot_listener():
             time.sleep(5)
 
 
-# 守护进程内跨轮复用同一 registry：refresh 失败时保留上一轮 mute 结果
-# （spec §2 降级）。cmd_summarize 子进程各自新建，首刷失败则全按勿扰。
+# 守护进程内跨轮复用同一 registry：免打扰查询失败时沿用上次已知状态
+# （spec §2 降级）。cmd_summarize 子进程各自新建，查询失败则按勿扰。
 _chat_registry: Optional[ChatRegistry] = None
 
 
@@ -207,13 +207,13 @@ def _get_chat_registry(special_enabled: bool) -> ChatRegistry:
     return _chat_registry
 
 
-def _fetch_window(config, start, end, processed_ids):
+def _fetch_window(config, start, end, processed_ids, unread_only=False):
     """拉取 [start, end) 内的相关消息。返回 (categorized, fetcher)。
-    fetcher 一并返回，供 _analyze_window 取上下文与特别关注判定（同一实例）。"""
+    fetcher 一并返回，供 _analyze_window 取上下文与特别关注判定（同一实例）。
+    搜索失败抛 LarkCliError（不返回残缺结果）。"""
     exclude_ids = exclude_chat_id_set(config)
     sf = config.get("special_focus") or {}
     registry = _get_chat_registry(bool(sf.get("enabled")))
-    registry.refresh()
     fetcher = Fetcher(
         keywords=config.get("keywords", []),
         registry=registry,
@@ -223,6 +223,7 @@ def _fetch_window(config, start, end, processed_ids):
         start, end,
         processed_ids=processed_ids,
         exclude_chat_ids=exclude_ids or None,
+        unread_only=unread_only,
     )
     return categorized, fetcher
 
@@ -235,17 +236,17 @@ def _autofill_config_names(config_path: Optional[str], fetcher) -> None:
         return
     path = config_path or str(listener_home() / "config.yaml")
     try:
-        config_editor.autofill_chat_names(path, registry.name_of)
+        config_editor.autofill_chat_names(path, get_chat_name)
     except Exception:  # noqa: BLE001
         logger.warning("配置补名/迁移失败（忽略，下轮再试）", exc_info=True)
 
 
-def _analyze_window(config, fetcher, categorized, start, end, my_user_id):
+def _analyze_window(config, fetcher, categorized, my_user_id):
     """取上下文 + 调 AI 分析。返回 analysis。"""
     context = {}
     context_limit = config.get("context_messages", 20)
     if context_limit > 0:
-        context = fetcher.fetch_context(categorized, start, end, limit=context_limit)
+        context = fetcher.fetch_context(categorized, limit=context_limit)
         ctx_total = sum(len(msgs) for msgs in context.values())
         if ctx_total:
             logger.info("Fetched %d context messages for %d chats", ctx_total, len(context))
@@ -288,17 +289,24 @@ def poll_once(
         start = state.last_poll_time or (now - timedelta(seconds=interval))
     else:
         # 自动轮询关闭（interval<=0）时，手动「汇总」的窗口不能再用 interval 兜底
-        # （回溯 0 秒＝零宽窗口必然为空）：无基准则回溯 30 分钟；有基准但太旧
-        # （如刚从轮询模式切过来）则封顶 24h，防止一次拉取数周消息爆 AI 成本。
+        # （回溯 0 秒＝零宽窗口必然为空）：无基准则回溯 30 分钟。
         start = state.last_poll_time or (now - timedelta(seconds=MANUAL_LOOKBACK_SECONDS))
-        start = max(start, now - timedelta(seconds=MANUAL_WINDOW_CAP_SECONDS))
+    cap = now - timedelta(seconds=WINDOW_CAP_SECONDS)
+    if not custom_start and start < cap:
+        # 基准太旧（休眠多日、刚从关闭轮询切回来）：封顶 24h。不封顶则一次拉
+        # 数周消息爆 AI 成本；且搜索失败不推进窗口，窗口越大越易超时、永远追不上。
+        logger.warning("距上次轮询已超过 24 小时，仅汇总最近 24 小时（%s 之前的消息已跳过）",
+                       cap.strftime("%m-%d %H:%M"))
+        start = cap
     end = now
 
     notify_cfg = config["notify"]
     my_user_id = notify_cfg["user_id"]
 
     processed_ids = set() if custom_start else state.processed_message_ids
-    categorized, fetcher = _fetch_window(config, start, end, processed_ids)
+    # 定时只推未读；手动「汇总」给全量，方便回顾。
+    categorized, fetcher = _fetch_window(config, start, end, processed_ids,
+                                         unread_only=not is_manual)
     _autofill_config_names(config_path, fetcher)
 
     total = sum(len(msgs) for msgs in categorized.values())
@@ -317,7 +325,7 @@ def poll_once(
         period = f"{start.strftime('%m-%d %H:%M')} ~ {end.strftime('%H:%M')}"
         _reply_bot(my_user_id, f"📊 {period} 找到 {total} 条相关消息，预计分析约 {format_duration(est)}")
 
-    analysis = _analyze_window(config, fetcher, categorized, start, end, my_user_id)
+    analysis = _analyze_window(config, fetcher, categorized, my_user_id)
 
     notifier = Notifier(
         user_id=my_user_id,
@@ -385,7 +393,7 @@ def cmd_summarize(start_ts: int, end_ts: int, quiet: bool = False) -> int:
     try:
         categorized, fetcher = _fetch_window(config, start, end, set())
         total = sum(len(msgs) for msgs in categorized.values())
-        analysis = (_analyze_window(config, fetcher, categorized, start, end, my_user_id)
+        analysis = (_analyze_window(config, fetcher, categorized, my_user_id)
                     if total else {})
         # 封套构建也在 try 内：spec 保证 stdout 永远是合法封套（含「汇总异常」），
         # 任何脏数据（如 chat_id 为 null）都不能以裸 traceback 收场。

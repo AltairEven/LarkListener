@@ -9,10 +9,25 @@ from typing import Optional
 from lark_listener import config as config_mod
 from lark_listener import service
 
-from lark_listener.common import TZ
+from lark_listener.binaries import LarkCliError, set_lark_profile
+from lark_listener.chats import MUTE_BATCH, query_muted
+from lark_listener.common import TZ, chunked
 
 # 服务必需的 lark-cli 用户授权 scope（doctor 修复指引与 setup 引导共用）。
 SEARCH_SCOPE = "search:message"
+
+# 缺了不影响拉消息、但会静默降级的授权：(可互换的 scope，首个用于修复指引, 后果)。
+# 已读查询只列一个：lark-cli 的 +messages-read-status 预检认的就是它。
+_SOFT_SCOPES = [
+    (("im:chat:read", "im:chat:readonly", "im:chat", "im:chat.user_setting:read"),
+     "免打扰识别失效，群一律按勿扰处理"),
+    (("im:message:readonly",), "已读过滤失效，已读消息也会推送"),
+]
+
+# lark-cli 版本门槛：消息搜索用到 --no-reactions；已读过滤用到 +messages-read-status。
+_CLI_MIN_SEARCH = (1, 0, 50)
+_CLI_MIN_READ_STATUS = (1, 0, 89)
+_CLI_UPGRADE_FIX = "npm install -g @larksuite/cli@latest && lark-listener restart"
 
 
 def probe_messages_search(appid: str, run=None) -> bool:
@@ -68,6 +83,46 @@ def check_service(status: dict) -> Check:
     return Check("service", "fail", "服务未安装", fix="lark-listener setup")
 
 
+def _check_cli_version(exe: str, run) -> Optional[Check]:
+    """版本过旧返回对应 Check，够新或解析不出（不据此误判）返回 None。
+    只能比版本号：未知命令加 --help 也返回 0，探不出命令是否存在。"""
+    import re
+    r = run([exe, "--version"], capture_output=True, text=True, timeout=10)
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", r.stdout or "")
+    if not m:
+        return None
+    version = tuple(map(int, m.groups()))
+    if version < _CLI_MIN_SEARCH:
+        return Check("lark_cli", "fail",
+                     f"lark-cli 过旧（{m.group()}，需 ≥ 1.0.50）：消息搜索会失败",
+                     fix=_CLI_UPGRADE_FIX)
+    if version < _CLI_MIN_READ_STATUS:
+        return Check("lark_cli", "warn",
+                     f"lark-cli 过旧（{m.group()}，需 ≥ 1.0.89）：已读过滤失效，已读消息也会推送",
+                     fix=_CLI_UPGRADE_FIX)
+    return None
+
+
+def _check_soft_scopes(exe: str, appid: str, run) -> Optional[Check]:
+    """已读过滤/免打扰识别所需授权。缺了服务照跑，用户只会觉得「怎么还在推
+    已读的」，所以由 doctor 点明。无问题返回 None。"""
+    import json as _json
+    wanted = " ".join(s for alts, _ in _SOFT_SCOPES for s in alts)
+    r = run([exe, "auth", "check", "--scope", wanted, "--profile", appid],
+            capture_output=True, text=True, timeout=30)
+    try:
+        granted = set(_json.loads(r.stdout)["granted"] or [])
+    except Exception:  # noqa: BLE001 — 输出不可解析/无 granted 字段时不据此误判
+        return None
+    missing = [(alts[0], why) for alts, why in _SOFT_SCOPES if not granted & set(alts)]
+    if not missing:
+        return None
+    return Check("lark_cli", "warn",
+                 "缺少授权：" + "；".join(f"{s}（{why}）" for s, why in missing),
+                 fix=f"lark-cli auth login --profile {appid} --scope "
+                     + ",".join(s for s, _ in missing))
+
+
 def check_lark_cli(run=None, appid: str = "", deep: bool = False) -> Check:
     """lark-cli 可用性检查。
 
@@ -91,6 +146,9 @@ def check_lark_cli(run=None, appid: str = "", deep: bool = False) -> Check:
         if r.returncode != 0:
             return Check("lark_cli", "warn", "lark-cli 执行异常（profile list 失败）",
                          fix="lark-cli config init；仍失败则重装：npm install -g @larksuite/cli")
+        old = _check_cli_version(exe, run)
+        if old and old.status == "fail":
+            return old
         if appid:
             try:
                 profiles = _json.loads(r.stdout)
@@ -112,10 +170,11 @@ def check_lark_cli(run=None, appid: str = "", deep: bool = False) -> Check:
             if not probe_messages_search(appid, run=run):
                 return Check("lark_cli", "fail",
                              "search:message 探测失败（授权过期或缺 scope）", fix=login_fix)
-            return Check("lark_cli", "ok", "lark-cli 可用，search:message 已验证")
+            return (old or _check_soft_scopes(exe, appid, run)
+                    or Check("lark_cli", "ok", "lark-cli 可用，search:message 已验证"))
         if deep and not appid:
-            return Check("lark_cli", "ok", "lark-cli 可用（配置缺 appid，已跳过授权真探）")
-        return Check("lark_cli", "ok", "lark-cli 可用（浅检不验授权时效，--deep 真探）")
+            return old or Check("lark_cli", "ok", "lark-cli 可用（配置缺 appid，已跳过授权真探）")
+        return old or Check("lark_cli", "ok", "lark-cli 可用（浅检不验授权时效，--deep 真探）")
     except Exception as e:  # noqa: BLE001
         return Check("lark_cli", "warn", f"lark-cli 调用失败：{e}", fix=login_fix)
 
@@ -215,55 +274,33 @@ def _deep_probe(provider, model, api_key, base_url):
         return False, str(e)
 
 
-def _probe_unmuted_chats(appid: str, run=None):
-    """chat-list --exclude-muted 单页真探：返回未免打扰群 id 集合，失败 None。
-    doctor 只需判定可用性与绑定群状态，单页 100 足够；分页全量是运行时
-    ChatRegistry 的职责。"""
-    import json as _json
-    import subprocess
-    from lark_listener.binaries import resolve_executable
-    run = run or subprocess.run
-    cmd = [resolve_executable("lark-cli"), "im", "+chat-list", "--exclude-muted",
-           "--page-size", "100", "--format", "json"]
-    if appid:
-        cmd += ["--profile", appid]
-    try:
-        r = run(cmd, capture_output=True, text=True, timeout=30)
-        data = _json.loads(r.stdout)
-        if r.returncode != 0 or not data.get("ok"):
-            return None
-        return {c.get("chat_id") for c in (data.get("data") or {}).get("chats") or []
-                if isinstance(c, dict) and c.get("chat_id")}
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def check_special_focus(config: dict, deep: bool = False, run=None) -> Check:
+def check_special_focus(config: dict, deep: bool = False) -> Check:
     """special_focus 配置体检。浅检只看形状（load_config 已钳制，重点是
-    提示语义）；--deep 真探未免打扰列表并核对绑定群状态——绑定了关注词的
-    群若已免打扰，关注词静默失效，这是用户最易踩的暗坑。"""
+    提示语义）；--deep 真查绑定群的免打扰状态——绑定了关注词的群若已免打扰
+    （或已退群），关注词静默失效，这是用户最易踩的暗坑。"""
     sf = config.get("special_focus") or {}
     if not sf.get("enabled"):
         return Check("special_focus", "ok", "特别关注未启用")
-    bound = sf.get("chats") or []
+    bound = [c for c in sf.get("chats") or [] if isinstance(c, dict) and c.get("chat_id")]
     if not deep:
         return Check("special_focus", "ok",
                      f"特别关注已启用（绑定 {len(bound)} 个群；--deep 可验证免打扰状态）")
-    unmuted = _probe_unmuted_chats(config.get("lark_cli_appid", ""), run=run)
-    if unmuted is None:
-        return Check("special_focus", "fail",
-                     "chat-list --exclude-muted 探测失败（特别关注将降级为全勿扰）",
-                     fix="lark-cli auth login --profile "
+    muted: dict = {}
+    try:
+        for chunk in chunked([c["chat_id"] for c in bound], MUTE_BATCH):
+            muted.update(query_muted(chunk))
+    except LarkCliError as e:
+        return Check("special_focus", "fail", f"绑定群的免打扰状态查询失败：{e}",
+                     fix="核对 special_focus.chats 里的 chat_id；或 lark-cli auth login --profile "
                          f"{config.get('lark_cli_appid', '')} 重新授权后重试")
-    muted_bound = [c for c in bound
-                   if isinstance(c, dict) and c.get("chat_id") not in unmuted]
+    muted_bound = [c for c in bound if muted.get(c["chat_id"], True)]
     if muted_bound:
-        names = "、".join((c.get("name") or c.get("chat_id", "")) for c in muted_bound)
+        names = "、".join(c.get("name") or c["chat_id"] for c in muted_bound)
         return Check("special_focus", "warn",
-                     f"绑定的群当前处于免打扰，关注关键词不会生效：{names}",
+                     f"绑定的群当前处于免打扰（或已不在群内），关注关键词不会生效：{names}",
                      fix="在飞书取消这些群的消息免打扰，或从 special_focus.chats 移除")
-    return Check("special_focus", "ok",
-                 f"特别关注已启用，{len(unmuted)} 个未免打扰群")
+    return Check("special_focus", "ok", f"特别关注已启用，绑定的 {len(bound)} 个群均未免打扰"
+                 if bound else "特别关注已启用（未绑定群关注词）")
 
 
 def run_doctor(deep: bool = False):
@@ -277,6 +314,7 @@ def run_doctor(deep: bool = False):
     log_path = service.LISTENER_HOME / "logs" / "stderr.log"
 
     appid = config.get("lark_cli_appid", "") if isinstance(config, dict) else ""
+    set_lark_profile(appid)
     checks = [
         check_config(),
         check_service(status),

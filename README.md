@@ -13,7 +13,7 @@
 > | | |
 > |---|---|
 > | **系统** | 仅 macOS（依赖 launchd 后台服务 + osascript 通知，暂不支持 Windows / Linux） |
-> | **依赖** | Python ≥ 3.9 · `lark-cli`（含 Node.js）· 一个 AI 后端：Claude / OpenAI 兼容（如 DeepSeek）/ 本地 ollama |
+> | **依赖** | Python ≥ 3.9 · `lark-cli` ≥ 1.0.89（含 Node.js）· 一个 AI 后端：Claude / OpenAI 兼容（如 DeepSeek）/ 本地 ollama |
 > | **两类界面** | ① CLI（终端跑 `lark-listener <命令>`，装和管服务）② Bot 聊天（在飞书里给 Bot 发自然语言，日常使用与改配置） |
 > | **数据目录 / 日志** | `~/.lark_listener/` · `~/.lark_listener/logs/stderr.log` |
 
@@ -123,6 +123,10 @@ exclude_chats:
 
 汇总卡片按分类分区展示，顺序为：🟦 私聊 → 🟩 @我 → 🟥 @所有人 → 🟪 特别关注 → 🟧 关键词命中；一条消息同时命中多类时，只归入最靠前的一类。
 
+**已读消息**：定时汇总只推你还没读的消息（已读的仍会作为上下文给 AI 参考）；手动「汇总」和 `lark-listener summarize` 给出时间窗内的全部消息，不管读没读。想回顾已读内容，发「汇总最近 1 小时」这类带时间的指令即可。已读状态查不到时（`lark-cli` 低于 1.0.89、缺 `im:message:readonly` 授权等）按未读处理，`doctor` 会提示。
+
+**停机后恢复**：电脑休眠或服务停了超过 24 小时，恢复后的第一次汇总只覆盖最近 24 小时，更早的消息会跳过（日志里有记录）。
+
 ## 五、命令参考
 
 服务管理：
@@ -173,7 +177,7 @@ lark-listener restart
 
 ## 七、出问题了？
 
-想一次性自检，可跑 `lark-listener doctor`——它会逐项检查配置、`lark-cli`、服务状态、上次轮询时效、AI 后端，并对有问题的项给出修复建议。注意浅检验不出授权过期：**怀疑授权问题或「收不到汇总」时跑 `lark-listener doctor --deep`**，它会真实探测 `search:message` 授权与 AI 后端连通。
+想一次性自检，可跑 `lark-listener doctor`——它会逐项检查配置、`lark-cli`、服务状态、上次轮询时效、AI 后端，并对有问题的项给出修复建议。注意浅检验不出授权过期：**怀疑授权问题或「收不到汇总」时跑 `lark-listener doctor --deep`**，它会真实探测 `search:message` 授权与 AI 后端连通，并检查已读过滤、免打扰识别所需的 `lark-cli` 版本与授权。
 
 或先看日志，多数问题都能在里面找到线索：
 

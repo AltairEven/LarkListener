@@ -5,7 +5,7 @@ description: 管理、诊断并按需汇总本机 LarkListener 飞书消息汇�
 
 # 操作 LarkListener（macOS 后台服务）
 
-LarkListener 是装在本机的 launchd 后台服务：定时拉飞书未读 → AI 汇总 → bot 私聊推送。
+LarkListener 是装在本机的 launchd 后台服务：定时拉飞书未读 → AI 汇总 → bot 私聊推送（定时只推未读；bot 手动「汇总」与 `summarize` 给全量）。
 本 skill 教你（AI）安装后如何安全操作它。**`lark-listener --help` 与 `lark-listener doctor`
 是契约的唯一事实源——本文若与其冲突，以命令输出为准。**
 
@@ -68,7 +68,8 @@ lark-listener status --json     # 服务三态 + 进程 PID + 文件位置 + 上
 勿扰群 = 飞书「免打扰」开启的群；特别关注群 = `special_focus.enabled=true` 时所有未免打扰的群（与是否在 `special_focus.chats` 中无关）；普通群 = 未免打扰的群（仅 `special_focus.enabled=false` 时存在）。`special_focus.chats` 只为单个群叠加专属关注关键词（仅影响 AI 分析侧重），不改变分类。
 
 ## 常见修复
-- 浅检 doctor 全绿但收不到汇总（授权过期浅检验不出）→ `lark-listener doctor --deep`（真探 search:message + AI 后端）
+- 浅检 doctor 全绿但收不到汇总（授权过期浅检验不出）→ `lark-listener doctor --deep`（真探 search:message + AI 后端 + 已读过滤/免打扰识别的前置）
+- 定时汇总还在推已读消息 → `lark-listener doctor --deep`：多为 lark-cli < 1.0.89 或缺 `im:message:readonly` 授权
 - 拉不到消息 → lark-cli 授权过期：`lark-cli auth login --profile <配置的 appid> --scope search:message`（appid 见 `lark-listener config get lark_cli_appid`）
 - bot 不回 → `lark-listener status`，没跑就 `lark-listener start`
 - 升级后行为没变 → 必须 `lark-listener restart`

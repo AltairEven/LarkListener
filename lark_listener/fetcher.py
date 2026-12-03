@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-import json
 import logging
 import subprocess
 from datetime import datetime
 from enum import Enum
 from typing import Any, Optional
 
-from lark_listener.binaries import lark_cli, get_chat_name as _binaries_get_chat_name
-from lark_listener.chats import ChatClass
+from lark_listener.binaries import (LarkCliError, lark_cli, lark_cli_json,
+                                    get_chat_name as _binaries_get_chat_name)
+from lark_listener.chats import ChatClass, ChatRegistry
+from lark_listener.common import chunked
 
 logger = logging.getLogger("lark_listener")
 
@@ -21,12 +22,13 @@ class MessageCategory(Enum):
     SPECIAL = "special"
 
 
-def _chunked(seq: list, n: int) -> list:
-    return [seq[i:i + n] for i in range(0, len(seq), n)]
+# 单次 --page-all 最多拉 40 页 × 50 = 2000 条（实测约 80 秒），超出的凭
+# page_token 续拉；_MAX_SEARCH_CALLS 是防 API 异常时无限翻页的保险丝。
+_SEARCH_TIMEOUT = 180
+_MAX_SEARCH_CALLS = 10
 
-
-# 合并抓取的每批会话数：限制单次 --chat-id 长度与单调用分页预算。
-_CHAT_BATCH = 10
+# +messages-read-status 单次最多查询的消息数（接口限制）。
+_READ_BATCH = 50
 
 
 # 机器人应用名的模块级成功缓存（app_id → app_name）：应用名基本不变，
@@ -34,15 +36,20 @@ _CHAT_BATCH = 10
 _APP_NAME_CACHE: dict[str, str] = {}
 
 
+def _sent_at(msg: dict) -> str:
+    return str(msg.get("create_time") or "")
+
+
 class Fetcher:
     def __init__(self, keywords: Optional[list[str]] = None,
                  registry=None, special_max_messages: int = 20):
         self.keywords = keywords or []
-        # registry=None（降级/兼容态）→ 群一律按勿扰、无特别关注抓取。
-        self.registry = registry
+        self.registry = registry or ChatRegistry()
         self.special_max_messages = special_max_messages
         # 实例级失败记录：权限未批（210508）等失败本轮不重试，下轮新实例再试。
         self._app_name_failed: set[str] = set()
+        # 本轮拉回的全部消息（含未入选、已读的），fetch_context 的取材来源。
+        self._pool: list[dict[str, Any]] = []
 
     def fetch(
         self,
@@ -50,75 +57,61 @@ class Fetcher:
         end: datetime,
         processed_ids: set[str],
         exclude_chat_ids: Optional[set[str]] = None,
+        unread_only: bool = False,
     ) -> dict[MessageCategory, list[dict[str, Any]]]:
+        """拉取窗口内消息并归类。固定三次搜索，与群数、关键词数无关：
+        私聊 / @我 / 群全量；关键词与特别关注在群全量里本地归类。
+        任一搜索失败抛 LarkCliError——绝不当成「没有消息」推进窗口。"""
         seen_ids: set[str] = set(processed_ids)
         _exclude = exclude_chat_ids or set()
         result = {cat: [] for cat in MessageCategory}
 
-        # Priority order: P2P > AT_ME > AT_ALL > SPECIAL > KEYWORD
-        # 1. Private messages
-        p2p_msgs = self._search(start, end, chat_type="p2p")
-        for msg in p2p_msgs:
-            mid = msg["message_id"]
-            if mid not in seen_ids and msg.get("chat_id") not in _exclude:
-                result[MessageCategory.P2P].append(msg)
-                seen_ids.add(mid)
+        p2p_msgs = self._search(start, end, "p2p")
+        # @我 单独搜：实测按 mentions 本地判断会漏。
+        at_msgs = self._search(start, end, "group", is_at_me=True)
+        group_msgs = self._search(start, end, "group")
+        self._pool = p2p_msgs + group_msgs
+        self.registry.refresh({m["chat_id"] for m in at_msgs + group_msgs
+                               if m.get("chat_id")} - _exclude)
 
-        # 2. @me / @all messages in groups
-        at_msgs = self._search(start, end, chat_type="group", is_at_me=True)
-        for msg in at_msgs:
-            mid = msg["message_id"]
-            if mid in seen_ids or msg.get("chat_id") in _exclude:
-                continue
-            content = msg.get("content", "")
+        def fresh(msgs):
+            for msg in msgs:
+                if msg["message_id"] not in seen_ids and msg.get("chat_id") not in _exclude:
+                    yield msg
+
+        def claim(cat, msg):
+            result[cat].append(msg)
+            seen_ids.add(msg["message_id"])
+
+        # Priority order: P2P > AT_ME > AT_ALL > SPECIAL > KEYWORD
+        for msg in fresh(p2p_msgs):
+            claim(MessageCategory.P2P, msg)
+
+        for msg in fresh(at_msgs):
+            content = str(msg.get("content") or "")
             # "@_all" 是飞书原始 content 的 @所有人 占位符（搜索 API 的
             # is_at_me 把 @所有人 也算「@我」返回）。
             is_at_all = ("@everyone" in content or "@所有人" in content
                          or "@all" in content or "@_all" in content)
             if is_at_all and self._classify(msg) is ChatClass.MUTED:
                 # 勿扰群 @所有人：仅命中关键词才收——跳过且不标 seen，
-                # 留给关键词搜索捞（命中即归关键词区）。
+                # 留给下面的关键词匹配捞（命中即归关键词区）。
                 continue
-            cat = MessageCategory.AT_ALL if is_at_all else MessageCategory.AT_ME
-            result[cat].append(msg)
-            seen_ids.add(mid)
+            claim(MessageCategory.AT_ALL if is_at_all else MessageCategory.AT_ME, msg)
 
-        # 3. Keyword matches
-        for keyword in self.keywords:
-            kw_msgs = self._search(start, end, query=keyword)
-            for msg in kw_msgs:
-                mid = msg["message_id"]
-                if mid not in seen_ids and msg.get("chat_id") not in _exclude:
-                    if self._classify(msg) is ChatClass.SPECIAL:
-                        # 归类优先级：特别关注 > 关键词——特别关注群的命中
-                        # 消息由下方全量抓取统一认领（不标 seen）。
-                        continue
-                    msg["matched_keyword"] = keyword
-                    result[MessageCategory.KEYWORD].append(msg)
-                    seen_ids.add(mid)
+        for msg in fresh(group_msgs):
+            if self._classify(msg) is ChatClass.SPECIAL:
+                claim(MessageCategory.SPECIAL, msg)
+                continue
+            text = str(msg.get("content") or "").lower()
+            keyword = next((k for k in self.keywords if k and k.lower() in text), None)
+            if keyword:
+                msg["matched_keyword"] = keyword
+                claim(MessageCategory.KEYWORD, msg)
 
-        # 4. 特别关注群全量抓取（合并调用：chat_id 逗号分隔，每批 _CHAT_BATCH 个）
-        special_ids = [cid for cid in
-                       (self.registry.special_chat_ids() if self.registry else [])
-                       if cid not in _exclude]
-        for chunk in _chunked(special_ids, _CHAT_BATCH):
-            msgs = self._search(start, end, chat_id=",".join(chunk))
-            by_chat: dict[str, list] = {}
-            for m in msgs:
-                if m["message_id"] in seen_ids or m.get("chat_id") in _exclude:
-                    continue
-                by_chat.setdefault(m.get("chat_id") or "unknown", []).append(m)
-            for cid, chat_msgs in by_chat.items():
-                chat_msgs.sort(key=lambda m: m.get("create_time", ""))
-                dropped = len(chat_msgs) - self.special_max_messages
-                if dropped > 0:
-                    # no silent caps：截断必须留痕
-                    logger.info("特别关注群 %s 本轮 %d 条超出上限 %d，丢弃最早 %d 条",
-                                cid, len(chat_msgs), self.special_max_messages, dropped)
-                    chat_msgs = chat_msgs[-self.special_max_messages:]
-                for m in chat_msgs:
-                    result[MessageCategory.SPECIAL].append(m)
-                    seen_ids.add(m["message_id"])
+        if unread_only:
+            self._drop_read(result)
+        self._cap_special(result)
 
         # Fill in missing chat names for group messages
         self._fill_chat_names(result)
@@ -127,51 +120,69 @@ class Fetcher:
 
         return result
 
+    def _drop_read(self, result: dict[MessageCategory, list[dict[str, Any]]]) -> None:
+        """去掉当前用户已读的消息。查不出状态的（调用失败、旧版 lark-cli 没有该
+        命令、接口不支持）一律算未读——宁可多推，不漏推。"""
+        ids = [m["message_id"] for msgs in result.values() for m in msgs]
+        read: set[str] = set()
+        for n, chunk in enumerate(chunked(ids, _READ_BATCH)):
+            try:
+                data = lark_cli_json("im", "+messages-read-status",
+                                     "--message-ids", ",".join(chunk),
+                                     "--as", "user", "--format", "json", timeout=30)
+            except LarkCliError as e:
+                # 失败多半是持续性的（旧版 CLI、缺授权）：不再试后面的批次。
+                logger.warning("已读状态查询失败，%d 条消息按未读处理：%s",
+                               len(ids) - n * _READ_BATCH, e)
+                break
+            read |= {i.get("message_id") for i in data.get("items") or []
+                     if isinstance(i, dict) and i.get("is_read") is True}
+        if read:
+            logger.info("跳过 %d 条已读消息", len(read))
+        for cat, msgs in result.items():
+            result[cat] = [m for m in msgs if m["message_id"] not in read]
+
+    def _cap_special(self, result: dict[MessageCategory, list[dict[str, Any]]]) -> None:
+        """特别关注群每群只留最近 special_max_messages 条。"""
+        by_chat: dict[str, list] = {}
+        for m in result[MessageCategory.SPECIAL]:
+            by_chat.setdefault(m["chat_id"], []).append(m)
+        kept: list[dict[str, Any]] = []
+        dropped_ids: set[str] = set()
+        for cid, msgs in by_chat.items():
+            msgs.sort(key=_sent_at)
+            dropped = msgs[:-self.special_max_messages]
+            if dropped:
+                # no silent caps：截断必须留痕
+                logger.info("特别关注群 %s 本轮 %d 条超出上限 %d，丢弃最早 %d 条",
+                            cid, len(msgs), self.special_max_messages, len(dropped))
+                dropped_ids |= {m["message_id"] for m in dropped}
+            kept += msgs[-self.special_max_messages:]
+        result[MessageCategory.SPECIAL] = kept
+        # 同步移出上下文来源：被上限丢弃的消息不得换个身份进 AI prompt。
+        self._pool = [m for m in self._pool if m["message_id"] not in dropped_ids]
+
     def fetch_context(
         self,
         categorized: dict[MessageCategory, list[dict[str, Any]]],
-        start: datetime,
-        end: datetime,
         limit: int = 20,
     ) -> dict[str, list[dict[str, Any]]]:
-        """Fetch surrounding messages for each chat to provide AI context.
-
-        合并抓取：所有目标会话 chat_id 逗号分隔、每批 _CHAT_BATCH 个一次调用，
-        拉回后本地按 chat 分组、各截最近 limit 条。特别关注群跳过——其窗口
-        全量已在 SPECIAL 类别里，再拉一遍纯属浪费。
-
-        已知权衡：合并调用共享单次 --page-all 分页预算——批内某个话痨群消息
-        极多时，会挤占同批安静群的上下文（静默变少/为空）。上下文是 AI 的
-        辅助信息（非主消息），且每批仅 10 群，可接受；如需隔离回退逐群调用。"""
-        special_chats = {m.get("chat_id")
-                         for m in categorized.get(MessageCategory.SPECIAL, [])}
-        chat_matched_ids: dict[str, set[str]] = {}
+        """各命中会话在本轮窗口内的其余消息（每会话最近 limit 条），供 AI 参考。
+        直接取自 fetch 已拉回的消息，不再发请求；已读未推的消息也由此成为上下文。"""
+        matched_ids: dict[str, set[str]] = {}
         for msgs in categorized.values():
             for msg in msgs:
-                chat_id = msg.get("chat_id", "")
-                if chat_id and chat_id not in special_chats:
-                    chat_matched_ids.setdefault(chat_id, set()).add(msg["message_id"])
+                if msg.get("chat_id"):
+                    matched_ids.setdefault(msg["chat_id"], set()).add(msg["message_id"])
 
         context: dict[str, list[dict[str, Any]]] = {}
-        # sorted：分块组合确定，单测可断言每批的 chat_id 组成
-        for chunk in _chunked(sorted(chat_matched_ids), _CHAT_BATCH):
-            all_msgs = self._search(start, end, chat_id=",".join(chunk))
-            by_chat: dict[str, list[dict[str, Any]]] = {}
-            for m in all_msgs:
-                by_chat.setdefault(m.get("chat_id", ""), []).append(m)
-            for chat_id in chunk:
-                ctx_msgs = [m for m in by_chat.get(chat_id, [])
-                            if m["message_id"] not in chat_matched_ids[chat_id]]
-                ctx_msgs.sort(key=lambda m: m.get("create_time", ""))
-                ctx_msgs = ctx_msgs[-limit:]
-                if ctx_msgs:
-                    context[chat_id] = ctx_msgs
-        return context
+        for m in sorted(self._pool, key=_sent_at):
+            chat_id = m.get("chat_id")
+            if chat_id in matched_ids and m["message_id"] not in matched_ids[chat_id]:
+                context.setdefault(chat_id, []).append(m)
+        return {cid: msgs[-limit:] for cid, msgs in context.items()}
 
     def _classify(self, msg: dict) -> ChatClass:
-        if self.registry is None:
-            return (ChatClass.MUTED if msg.get("chat_type") == "group"
-                    else ChatClass.NORMAL)
         return self.registry.classify(msg.get("chat_id") or "",
                                       msg.get("chat_type", ""))
 
@@ -256,52 +267,36 @@ class Fetcher:
         self,
         start: datetime,
         end: datetime,
-        chat_type: Optional[str] = None,
+        chat_type: str,
         is_at_me: bool = False,
-        query: Optional[str] = None,
-        chat_id: Optional[str] = None,
     ) -> list[dict[str, Any]]:
+        """搜索窗口内某类会话的消息（自动续翻页）。失败抛 LarkCliError。"""
         args = [
             "im", "+messages-search",
+            "--chat-type", chat_type,
             "--start", start.replace(microsecond=0).isoformat(),
             "--end", end.replace(microsecond=0).isoformat(),
             "--format", "json",
-            "--page-all",
+            "--page-all", "--page-size", "50",
+            "--no-reactions",
         ]
-        if chat_type:
-            args.extend(["--chat-type", chat_type])
         if is_at_me:
             args.append("--is-at-me")
-        if query:
-            args.extend(["--query", query])
-        if chat_id:
-            args.extend(["--chat-id", chat_id])
-        cmd = lark_cli(*args)
 
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        except (subprocess.TimeoutExpired, OSError):
-            return []
-        if proc.returncode != 0:
-            return []
-
-        try:
-            data = json.loads(proc.stdout)
-        except json.JSONDecodeError:
-            # lark-cli succeeded but emitted non-JSON (warning, empty, etc.)
-            return []
-        if not data.get("ok"):
-            return []
-
-        # lark-cli wraps results in data.messages or data.items
-        # `or {}` 而非 .get 默认值：真实响应见过 `"data": null`。
-        inner = data.get("data") or {}
-        if not isinstance(inner, dict):
-            return []
-        msgs = inner.get("messages", inner.get("items", []))
-        if not isinstance(msgs, list):
-            return []
-        # 入口统一过滤缺 message_id / 非 dict 的脏消息：下游 fetch/analyzer/
-        # poll_once 多处裸取 message_id，且都发生在 state 推进之前——一条脏
-        # 消息会让 last_poll_time 冻结、同窗每轮重拉（毒消息循环）。
-        return [m for m in msgs if isinstance(m, dict) and m.get("message_id")]
+        found: list[dict[str, Any]] = []
+        page_token = ""
+        for _ in range(_MAX_SEARCH_CALLS):
+            data = lark_cli_json(*args, *(["--page-token", page_token] if page_token else []),
+                                 timeout=_SEARCH_TIMEOUT)
+            msgs = data.get("messages", data.get("items"))
+            # 入口统一过滤缺 message_id / 非 dict 的脏消息：下游 fetch/analyzer/
+            # poll_once 多处裸取 message_id，且都发生在 state 推进之前——一条脏
+            # 消息会让 last_poll_time 冻结、同窗每轮重拉（毒消息循环）。
+            found += [m for m in (msgs if isinstance(msgs, list) else [])
+                      if isinstance(m, dict) and m.get("message_id")]
+            page_token = data.get("page_token") or ""
+            if not data.get("has_more") or not page_token:
+                return found
+        logger.warning("消息搜索（%s）达到翻页上限，仅取到 %d 条，窗口内其余消息被忽略",
+                       chat_type, len(found))
+        return found

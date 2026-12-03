@@ -567,7 +567,7 @@ def test_fetch_window_returns_categorized_and_fetcher(MockFetcher):
     assert categorized == {"cat": [{"message_id": "m1"}]}
     assert returned is fetcher
     fetcher.fetch.assert_called_once_with(
-        start, end, processed_ids=set(), exclude_chat_ids={"oc_x"})
+        start, end, processed_ids=set(), exclude_chat_ids={"oc_x"}, unread_only=False)
 
 
 @patch("lark_listener.main.Analyzer")
@@ -579,7 +579,7 @@ def test_analyze_window_returns_analysis(MockAnalyzer):
     start = datetime(2026, 6, 9, 10, 0, tzinfo=main_mod.TZ)
     end = datetime(2026, 6, 9, 11, 0, tzinfo=main_mod.TZ)
     analysis = main_mod._analyze_window(
-        config, fetcher, {"cat": [{"message_id": "m1"}]}, start, end, "ou")
+        config, fetcher, {"cat": [{"message_id": "m1"}]}, "ou")
     assert analysis == {"oc": "analysis"}
     MockAnalyzer.return_value.analyze.assert_called_once()
     fetcher.fetch_context.assert_not_called()
@@ -805,7 +805,32 @@ def test_poll_once_interval_zero_caps_stale_window(MockFetcher, MockAnalyzer, Mo
 
     start, end = mock_fetcher.fetch.call_args.args[:2]
     width = (end - start).total_seconds()
-    assert width == pytest.approx(main_mod.MANUAL_WINDOW_CAP_SECONDS, abs=5)
+    assert width == pytest.approx(main_mod.WINDOW_CAP_SECONDS, abs=5)
+
+
+@patch("lark_listener.main.Fetcher")
+def test_poll_once_scheduled_caps_stale_window(MockFetcher, tmp_path, caplog):
+    """定时轮询同样封顶 24h：搜索失败不推进窗口，休眠多日后窗口若不封顶会
+    越拖越大、越大越易超时，永远追不上。截断必须留痕。"""
+    MockFetcher.return_value.fetch.return_value = {cat: [] for cat in MessageCategory}
+    cfg, state_path = _write_cfg(tmp_path)
+    stale = (_dt.now(main_mod.TZ) - _td(days=14)).isoformat()
+    with open(state_path, "w") as f:
+        f.write(json.dumps({"last_poll_time": stale, "processed_message_ids": []}))
+    poll_once(cfg, state_path)
+    start, end = MockFetcher.return_value.fetch.call_args.args[:2]
+    assert (end - start).total_seconds() == pytest.approx(main_mod.WINDOW_CAP_SECONDS, abs=5)
+    assert "24 小时" in caplog.text
+
+
+@patch("lark_listener.main._reply_bot")
+@patch("lark_listener.main.Fetcher")
+def test_poll_once_custom_start_not_capped(MockFetcher, _reply, tmp_path):
+    """用户明确指定的起点（「汇总最近三天」）不封顶。"""
+    MockFetcher.return_value.fetch.return_value = {cat: [] for cat in MessageCategory}
+    start = _dt.now(main_mod.TZ) - _td(days=3)
+    poll_once(*_write_cfg(tmp_path), custom_start=start, is_manual=True)
+    assert MockFetcher.return_value.fetch.call_args.args[0] == start
 
 
 @patch("lark_listener.main.Notifier")
@@ -1014,20 +1039,18 @@ from lark_listener.common import TZ
 class _FakeRegistry:
     def __init__(self, special_enabled=False):
         self.special_enabled = special_enabled
-    def refresh(self):
+    def refresh(self, chat_ids):
         return False
     def classify(self, chat_id, chat_type):
         from lark_listener.chats import ChatClass
         return ChatClass.MUTED if chat_type == "group" else ChatClass.NORMAL
     def special_chat_ids(self):
         return []
-    def name_of(self, chat_id):
-        return ""
 
 
 @pytest.fixture(autouse=True)
 def _stub_chat_registry(monkeypatch):
-    """poll_once/_fetch_window 不真发 chat-list；每个用例重置全局 registry。"""
+    """poll_once/_fetch_window 不真查免打扰状态；每个用例重置全局 registry。"""
     monkeypatch.setattr(main_mod, "_chat_registry", None, raising=False)
     monkeypatch.setattr(main_mod, "ChatRegistry", _FakeRegistry, raising=False)
     yield
@@ -1035,7 +1058,7 @@ def _stub_chat_registry(monkeypatch):
 
 
 def test_fetch_window_builds_registry_and_fetcher(tmp_path, monkeypatch):
-    """_fetch_window：建 registry、refresh、按 special_focus 配置组装 Fetcher。"""
+    """_fetch_window：建 registry、按 special_focus 配置组装 Fetcher。"""
     captured = {}
 
     class _SpyFetcher:
@@ -1043,7 +1066,7 @@ def test_fetch_window_builds_registry_and_fetcher(tmp_path, monkeypatch):
             captured["keywords"] = keywords
             captured["registry"] = registry
             captured["special_max_messages"] = special_max_messages
-        def fetch(self, start, end, processed_ids, exclude_chat_ids=None):
+        def fetch(self, start, end, processed_ids, exclude_chat_ids=None, unread_only=False):
             captured["exclude"] = exclude_chat_ids
             return {cat: [] for cat in MessageCategory}
 
@@ -1094,7 +1117,7 @@ def test_analyze_window_passes_special_chats(monkeypatch):
     categorized[MessageCategory.SPECIAL] = [{"message_id": "m1", "chat_id": "oc_vip"}]
     start = datetime(2026, 6, 11, 10, 0, tzinfo=TZ)
     end = datetime(2026, 6, 11, 11, 0, tzinfo=TZ)
-    main_mod._analyze_window(config, _F(), categorized, start, end, "ou_me")
+    main_mod._analyze_window(config, _F(), categorized, "ou_me")
     # 只包含本轮出现的特别关注会话；绑定词跟随
     assert captured["special_chats"] == {"oc_vip": ["扩容"]}
 
@@ -1127,3 +1150,66 @@ def test_autofill_skipped_for_non_registry(monkeypatch, tmp_path):
         registry = object()
     main_mod._autofill_config_names(str(p), _F())   # 不抛、不改文件
     assert p.read_text(encoding="utf-8") == "exclude_chats: []\n"
+
+
+# --- 已读过滤接线：定时只推未读，手动/按需给全量 ---
+
+
+@pytest.mark.parametrize("kwargs,expected", [
+    ({}, True),
+    ({"is_manual": True}, False),
+    ({"is_manual": True, "custom_start": _dt(2026, 6, 9, 10, 0, tzinfo=_TZ8)}, False),
+])
+@patch("lark_listener.main._reply_bot")
+@patch("lark_listener.main.Fetcher")
+def test_poll_once_unread_only_for_scheduled_polls(MockFetcher, _reply, kwargs, expected, tmp_path):
+    MockFetcher.return_value.fetch.return_value = {cat: [] for cat in MessageCategory}
+    poll_once(*_write_cfg(tmp_path), **kwargs)
+    assert MockFetcher.return_value.fetch.call_args.kwargs["unread_only"] is expected
+
+
+@patch("lark_listener.main._fetch_window", return_value=({}, None))
+@patch("lark_listener.main.set_lark_profile")
+@patch("lark_listener.main.load_config", return_value=_mock_cfg())
+def test_cmd_summarize_fetches_everything(_cfg, _prof, mock_fetch, capsys):
+    main_mod.cmd_summarize(1000, 2000, quiet=True)
+    assert mock_fetch.call_args.kwargs.get("unread_only", False) is False
+
+
+@patch("lark_listener.main.Notifier")
+@patch("lark_listener.main.Fetcher")
+def test_poll_once_search_failure_keeps_window(MockFetcher, MockNotifier, tmp_path):
+    """搜索失败：抛给 run 循环计错，且不推进 last_poll_time——下轮重拉同一窗口。"""
+    from lark_listener.binaries import LarkCliError
+    from lark_listener.state import State
+    cfg, state_path = _write_cfg(tmp_path)
+    before = _dt(2026, 6, 9, 10, 0, tzinfo=_TZ8)
+    st = State(state_path)
+    st.last_poll_time = before
+    st.save()
+    MockFetcher.return_value.fetch.side_effect = LarkCliError("boom")
+    with pytest.raises(LarkCliError):
+        poll_once(cfg, state_path)
+    assert State(state_path).last_poll_time == before
+    MockNotifier.return_value.notify.assert_not_called()
+
+
+@patch("lark_listener.main.Analyzer")
+def test_analyze_window_passes_context_limit(MockAnalyzer):
+    fetcher = MagicMock()
+    fetcher.fetch_context.return_value = {}
+    config = {"context_messages": 7, "keywords": [], "ai": {"provider": "claude", "model": "m"}}
+    cat = {MessageCategory.P2P: [{"message_id": "m1"}]}
+    main_mod._analyze_window(config, fetcher, cat, "ou")
+    fetcher.fetch_context.assert_called_once_with(cat, limit=7)
+
+
+def test_autofill_uses_single_chat_lookup(tmp_path, monkeypatch):
+    """配置补名逐群查名（registry 不再持有群名）。"""
+    p = tmp_path / "config.yaml"
+    p.write_text("exclude_chats:\n  - chat_id: oc_a\n    name: ''\n", encoding="utf-8")
+    monkeypatch.setattr(main_mod, "get_chat_name", lambda cid: "某群")
+    class _F:
+        registry = _FakeRegistry()
+    main_mod._autofill_config_names(str(p), _F())
+    assert "某群" in p.read_text(encoding="utf-8")

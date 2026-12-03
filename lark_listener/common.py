@@ -20,3 +20,7 @@ def listener_home() -> Path:
     """数据目录：$LARK_LISTENER_HOME（dev 隔离）或 ~/.lark_listener。"""
     home = os.environ.get("LARK_LISTENER_HOME")
     return Path(home).expanduser() if home else Path.home() / ".lark_listener"
+
+
+def chunked(seq: list, n: int) -> list:
+    return [seq[i:i + n] for i in range(0, len(seq), n)]

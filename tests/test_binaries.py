@@ -104,3 +104,69 @@ def test_event_subscriber_pkill_pattern():
     assert re.search(p, "node /x/lark-cli event +subscribe --as bot --force --profile cli_mine")
     assert not re.search(p, "node /x/lark-cli event +subscribe --as bot --force --profile cli_mine123")
     assert not re.search(p, "node /x/lark-cli event consume Key --as bot --profile cli_mine")
+
+
+# --- lark_cli_json：读类命令的统一调用（失败必须带原因抛出，不得静默成空） ---
+
+import json as _json
+import subprocess as _sp
+import pytest
+from lark_listener.binaries import LarkCliError, lark_cli_json
+
+
+@pytest.fixture
+def no_retry_delay(monkeypatch):
+    monkeypatch.setattr("lark_listener.binaries.time.sleep", lambda _s: None)
+
+
+def _proc(stdout="", rc=0, stderr=""):
+    return MagicMock(returncode=rc, stdout=stdout, stderr=stderr)
+
+
+@patch("lark_listener.binaries.subprocess.run")
+def test_lark_cli_json_returns_data(mock_run):
+    mock_run.return_value = _proc('{"ok": true, "data": {"items": [1]}}')
+    assert lark_cli_json("im", "x") == {"items": [1]}
+
+
+@patch("lark_listener.binaries.subprocess.run")
+def test_lark_cli_json_null_data_is_empty(mock_run):
+    """真实响应见过 `"data": null`：成功但无内容，不是失败。"""
+    mock_run.return_value = _proc('{"ok": true, "data": null}')
+    assert lark_cli_json("im", "x") == {}
+
+
+@patch("lark_listener.binaries.subprocess.run")
+def test_lark_cli_json_retries_once_then_succeeds(mock_run, no_retry_delay):
+    mock_run.side_effect = [_proc(rc=1, stderr="boom"), _proc('{"ok": true, "data": {"a": 1}}')]
+    assert lark_cli_json("im", "x") == {"a": 1}
+
+
+@pytest.mark.parametrize("bad", [
+    _proc(rc=1, stderr="rate limited"),
+    _proc("Warning: rate limited\nnot json"),
+    _proc('{"ok": false, "error": {"message": "rate limited"}}'),
+    _proc('["rate limited"]'),
+])
+@patch("lark_listener.binaries.subprocess.run")
+def test_lark_cli_json_raises_with_reason_after_retry(mock_run, bad, no_retry_delay):
+    mock_run.return_value = bad
+    with pytest.raises(LarkCliError, match="rate limited"):
+        lark_cli_json("im", "x")
+    assert mock_run.call_count == 2
+
+
+@patch("lark_listener.binaries.subprocess.run")
+def test_lark_cli_json_timeout_not_retried(mock_run):
+    """超时不重试：搜索单次超时达数分钟，再等一轮会把轮询线程拖死。"""
+    mock_run.side_effect = _sp.TimeoutExpired(cmd="lark-cli", timeout=60)
+    with pytest.raises(LarkCliError, match="超时"):
+        lark_cli_json("im", "x")
+    assert mock_run.call_count == 1
+
+
+@patch("lark_listener.binaries.subprocess.run")
+def test_lark_cli_json_missing_executable_raises_same_error(mock_run, no_retry_delay):
+    mock_run.side_effect = OSError("no such file")
+    with pytest.raises(LarkCliError, match="no such file"):
+        lark_cli_json("im", "x")

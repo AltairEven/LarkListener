@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -69,6 +70,40 @@ def lark_cli(*args: str) -> list[str]:
     return cmd
 
 
+class LarkCliError(RuntimeError):
+    """lark-cli 读取失败（已含原因）。"""
+
+
+def lark_cli_json(*args: str, timeout: int = 60) -> dict:
+    """跑一条只读 lark-cli 命令，返回响应的 data 部分。
+
+    失败（非零退出 / 非 JSON / ok=false / 起不来）重试一次，仍失败抛
+    LarkCliError 并带上原因——曾经失败一律按空结果处理且不留日志，轮询窗口
+    照常推进，消息就此丢失。超时不重试：搜索单次可达数分钟。
+    """
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(lark_cli(*args), capture_output=True,
+                                  text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise LarkCliError(f"lark-cli {' '.join(args[:2])} 超时（{timeout}s）") from None
+        except OSError as e:
+            reason = str(e)
+        else:
+            try:
+                resp = json.loads(proc.stdout)
+                if proc.returncode == 0 and isinstance(resp, dict) and resp.get("ok"):
+                    data = resp.get("data")
+                    return data if isinstance(data, dict) else {}
+            except json.JSONDecodeError:
+                pass
+            reason = f"rc={proc.returncode} {proc.stderr or proc.stdout}"
+        if attempt == 0:
+            time.sleep(1)
+    raise LarkCliError(f"lark-cli {' '.join(args[:2])} 失败："
+                       + " ".join(reason.split())[:300])
+
+
 def event_subscriber_pkill_pattern(profile: str) -> str:
     """本实例 event 订阅子进程的 pkill -f（ERE）模式——唯一事实源。
 
@@ -82,7 +117,7 @@ def event_subscriber_pkill_pattern(profile: str) -> str:
 def get_chat_name(chat_id: str) -> str:
     """经 `im chats get` 查群名：先 user 后 bot 身份重试（bot 才在的群 user
     身份查不到）。失败/查不到返回空串——调用方一律按「无名」处理。
-    fetcher 群名补全与 ChatRegistry 配置补名共用的唯一实现。"""
+    fetcher 群名补全与配置补名（autofill）共用的唯一实现。"""
     for identity in ("user", "bot"):
         try:
             proc = subprocess.run(

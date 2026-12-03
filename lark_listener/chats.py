@@ -2,16 +2,15 @@ from __future__ import annotations
 
 import json
 import logging
-import subprocess
 from enum import Enum
-from typing import Optional
 
-from lark_listener.binaries import lark_cli, get_chat_name as _binaries_get_chat_name
+from lark_listener.binaries import LarkCliError, lark_cli_json
+from lark_listener.common import chunked
 
 logger = logging.getLogger("lark_listener")
 
-# 翻页保险丝：100/页 × 20 = 2000 个未免打扰群封顶，防 API 异常时无限翻页。
-_MAX_PAGES = 20
+# chat.user_setting batch_query 单次最多查询的群数（接口限制）。
+MUTE_BATCH = 10
 
 
 class ChatClass(Enum):
@@ -23,78 +22,57 @@ class ChatClass(Enum):
 def classify_chat(
     chat_id: str,
     chat_type: str,
-    unmuted_group_ids: Optional[set],
+    unmuted_group_ids: set,
     special_enabled: bool,
 ) -> ChatClass:
-    """分类纯函数核。unmuted_group_ids=None 表示从未成功拉到未免打扰列表
-    （首刷失败的降级态）：群一律按勿扰处理（宁可少收不误收）。
-    p2p 恒 NORMAL——mute 不影响私聊行为（spec §1）。"""
-    if chat_type != "group":
+    """分类纯函数核。不在 unmuted_group_ids 里的群（含查询失败、状态未知的）
+    一律按勿扰处理（宁可少收不误收）。话题群（topic）按群处理。p2p 恒 NORMAL——mute 不影响私聊行为（spec §1）。"""
+    if chat_type == "p2p":
         return ChatClass.NORMAL
-    if not unmuted_group_ids or chat_id not in unmuted_group_ids:
+    if chat_id not in unmuted_group_ids:
         return ChatClass.MUTED
     return ChatClass.SPECIAL if special_enabled else ChatClass.NORMAL
 
 
+def query_muted(chat_ids: list) -> dict:
+    """查一批群（≤ MUTE_BATCH）的免打扰状态：chat_id -> 是否免打扰。
+    已退出的群不在结果里；失败抛 LarkCliError。"""
+    data = lark_cli_json("im", "chat.user_setting", "batch_query",
+                         "--data", json.dumps({"chat_ids": chat_ids}),
+                         "--as", "user", "--format", "json", timeout=30)
+    return {it["chat_id"]: bool(it.get("is_muted"))
+            for it in data.get("items") or []
+            if isinstance(it, dict) and it.get("chat_id")}
+
+
 class ChatRegistry:
-    """未免打扰群注册表：每轮产出汇总前 refresh 一次（产出时刷新＝等效实时，
-    spec §2）。免打扰是用户维度设置，消息搜索与 chats get 均不携带，
-    `chat-list --exclude-muted` 是唯一数据源。"""
+    """群免打扰状态注册表：每轮只查本轮有消息的群（产出时查询＝等效实时，
+    spec §2）。不拉全量群列表——群多时（数千个）既慢又会被翻页上限截断，
+    截断的群被静默误判为勿扰。"""
 
     def __init__(self, special_enabled: bool = False):
         self.special_enabled = special_enabled
-        # chat_id -> name。None 表示从未成功刷新（降级：全按勿扰）。
-        self._unmuted: Optional[dict] = None
+        self._unmuted: set = set()
 
-    def refresh(self) -> bool:
-        """拉取未免打扰群列表（带翻页）。失败保留上一轮结果并返回 False。"""
-        chats: dict[str, str] = {}
-        page_token = ""
-        for _ in range(_MAX_PAGES):
-            args = ["im", "+chat-list", "--exclude-muted",
-                    "--page-size", "100", "--format", "json"]
-            if page_token:
-                args += ["--page-token", page_token]
+    def refresh(self, chat_ids) -> bool:
+        """查询给定群的免打扰状态。失败的批次保留上次已知状态（从未查到过的
+        按勿扰），有任一批失败返回 False。"""
+        ok = True
+        for chunk in chunked(sorted(chat_ids), MUTE_BATCH):
             try:
-                proc = subprocess.run(lark_cli(*args), capture_output=True,
-                                      text=True, timeout=30)
-            except Exception:  # noqa: BLE001 — best-effort：失败沿用旧结果
-                logger.warning("chat-list --exclude-muted 调用失败，沿用上一轮 mute 状态")
-                return False
-            if proc.returncode != 0:
-                logger.warning("chat-list --exclude-muted 返回失败（rc=%s），沿用上一轮 mute 状态",
-                               proc.returncode)
-                return False
-            try:
-                data = json.loads(proc.stdout)
-            except json.JSONDecodeError:
-                logger.warning("chat-list --exclude-muted 输出非 JSON，沿用上一轮 mute 状态")
-                return False
-            if not data.get("ok"):
-                logger.warning("chat-list --exclude-muted 返回 ok=false，沿用上一轮 mute 状态")
-                return False
-            inner = data.get("data") or {}
-            for c in inner.get("chats") or []:
-                if isinstance(c, dict) and c.get("chat_id"):
-                    chats[c["chat_id"]] = str(c.get("name") or "")
-            page_token = inner.get("page_token") or ""
-            if not inner.get("has_more") or not page_token:
-                break
-        self._unmuted = chats
-        return True
+                status = query_muted(chunk)
+            except LarkCliError as e:
+                logger.warning("免打扰状态查询失败，%d 个群沿用上次已知状态（未知按勿扰）：%s",
+                               len(chunk), e)
+                ok = False
+                continue
+            for chat_id, muted in status.items():
+                (self._unmuted.discard if muted else self._unmuted.add)(chat_id)
+        return ok
 
     def classify(self, chat_id: str, chat_type: str) -> ChatClass:
-        unmuted = set(self._unmuted) if self._unmuted is not None else None
-        return classify_chat(chat_id, chat_type, unmuted, self.special_enabled)
+        return classify_chat(chat_id, chat_type, self._unmuted, self.special_enabled)
 
     def special_chat_ids(self) -> list:
-        """特别关注群 id 列表（开关关闭或无数据时为空）。"""
-        if not self.special_enabled or not self._unmuted:
-            return []
-        return list(self._unmuted)
-
-    def name_of(self, chat_id: str) -> str:
-        """群名解析（供配置补名）：优先未免打扰列表，勿扰群回落单群查询。"""
-        if self._unmuted and chat_id in self._unmuted:
-            return self._unmuted[chat_id]
-        return _binaries_get_chat_name(chat_id)
+        """已知的特别关注群 id 列表（开关关闭或无数据时为空）。"""
+        return list(self._unmuted) if self.special_enabled else []

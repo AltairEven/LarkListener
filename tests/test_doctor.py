@@ -1,5 +1,7 @@
 from datetime import datetime, timezone, timedelta
 
+import pytest
+
 from lark_listener import doctor
 
 TZ = timezone(timedelta(hours=8))
@@ -179,7 +181,7 @@ def test_check_lark_cli_deep_probe_detects_expired_auth(monkeypatch):
     def fake_run(argv, **kw):
         class _R:
             returncode = 0
-        if "profile" in argv:
+        if "profile" in argv or "--version" in argv:
             _R.stdout = '[{"appId": "cli_mine", "active": true}]'
         else:
             assert "--profile" in argv and "cli_mine" in argv
@@ -274,34 +276,122 @@ def test_special_focus_shallow_ok():
     assert c.status == "ok" and "--deep" in c.detail
 
 
-def _fake_run_unmuted(chat_ids):
-    import json as _json
-    def run(args, **kwargs):
-        class R:
-            returncode = 0
-            stdout = _json.dumps({"ok": True, "data": {
-                "chats": [{"chat_id": cid, "name": cid} for cid in chat_ids],
-                "has_more": False, "page_token": ""}})
-        return R()
-    return run
+@pytest.fixture(autouse=True)
+def _restore_lark_profile(monkeypatch):
+    """run_doctor 会钉住 profile（模块全局）；用例结束自动还原。"""
+    import lark_listener.binaries as binaries
+    monkeypatch.setattr(binaries, "_lark_profile", None)
 
 
-def test_special_focus_deep_warns_muted_binding():
-    c = check_special_focus(
-        _cfg_sf(chats=[{"chat_id": "oc_muted", "name": "勿扰群", "keywords": ["x"]}]),
-        deep=True, run=_fake_run_unmuted(["oc_other"]))
-    assert c.status == "warn" and "勿扰群" in c.detail
+def _stub_muted(monkeypatch, muted: dict):
+    asked = []
+    def fake(ids):
+        asked.append(list(ids))
+        return {c: muted[c] for c in ids if c in muted}
+    monkeypatch.setattr(doctor, "query_muted", fake)
+    return asked
 
 
-def test_special_focus_deep_probe_failure():
-    def bad_run(args, **kwargs):
-        raise OSError("no cli")
-    c = check_special_focus(_cfg_sf(), deep=True, run=bad_run)
-    assert c.status == "fail"
+def _bound(*ids):
+    return [{"chat_id": c, "name": f"群{c}", "keywords": []} for c in ids]
 
 
-def test_special_focus_deep_all_unmuted_ok():
-    c = check_special_focus(
-        _cfg_sf(chats=[{"chat_id": "oc_vip", "name": "VIP", "keywords": []}]),
-        deep=True, run=_fake_run_unmuted(["oc_vip"]))
+def test_special_focus_deep_warns_muted_and_left_bindings(monkeypatch):
+    """绑定群已免打扰、或已不在群内（接口不返回），关注词都不会生效。"""
+    _stub_muted(monkeypatch, {"oc_muted": True, "oc_ok": False})
+    c = check_special_focus(_cfg_sf(chats=_bound("oc_muted", "oc_ok", "oc_left")), deep=True)
+    assert c.status == "warn"
+    assert "群oc_muted" in c.detail and "群oc_left" in c.detail and "群oc_ok" not in c.detail
+
+
+def test_special_focus_deep_asks_only_bound_chats_in_batches(monkeypatch):
+    """只查绑定的群（曾只看群列表首页 100 个，其余绑定群被误报免打扰）。"""
+    ids = [f"oc_{i:02d}" for i in range(11)]
+    asked = _stub_muted(monkeypatch, {c: False for c in ids})
+    c = check_special_focus(_cfg_sf(chats=_bound(*ids)), deep=True)
     assert c.status == "ok"
+    assert [len(a) for a in asked] == [10, 1]
+
+
+def test_special_focus_deep_no_bound_chats_makes_no_query(monkeypatch):
+    asked = _stub_muted(monkeypatch, {})
+    assert check_special_focus(_cfg_sf(), deep=True).status == "ok"
+    assert asked == []
+
+
+def test_special_focus_deep_query_failure(monkeypatch):
+    from lark_listener.binaries import LarkCliError
+    def boom(ids):
+        raise LarkCliError("scope missing")
+    monkeypatch.setattr(doctor, "query_muted", boom)
+    c = check_special_focus(_cfg_sf(chats=_bound("oc_a")), deep=True)
+    assert c.status == "fail" and "scope missing" in c.detail
+
+
+def test_run_doctor_pins_configured_profile(monkeypatch):
+    import lark_listener.binaries as binaries
+    monkeypatch.setattr(doctor.config_mod, "load_config",
+                        lambda *a, **k: {"lark_cli_appid": "cli_x", "poll_interval": 300})
+    monkeypatch.setattr(doctor.service, "collect_status", lambda: {"state": "running"})
+    monkeypatch.setattr(doctor, "check_lark_cli", lambda *a, **k: doctor.Check("lark_cli", "ok"))
+    doctor.run_doctor()
+    assert binaries.get_lark_profile() == "cli_x"
+
+
+# --- --deep：缺了不影响拉消息、但会静默降级的能力 ---
+
+
+_ALL_GRANTED = '{"granted": ["im:chat:read", "im:message:readonly"]}'
+
+
+def _lark_cli_check(monkeypatch, version="1.0.100", auth_check=_ALL_GRANTED, deep=True):
+    import lark_listener.binaries as binaries
+    monkeypatch.setattr(binaries, "resolve_executable", lambda name: "/usr/local/bin/lark-cli")
+
+    def fake_run(argv, **kw):
+        class _R:
+            returncode, stdout = 0, '{"ok": true, "data": {}}'
+        if "--version" in argv:
+            _R.stdout = f"lark-cli version {version}\n"
+        elif "list" in argv:
+            _R.stdout = '[{"appId": "cli_mine"}]'
+        elif "check" in argv:
+            _R.stdout = auth_check
+        return _R()
+
+    return doctor.check_lark_cli(run=fake_run, appid="cli_mine", deep=deep)
+
+
+@pytest.mark.parametrize("deep", [False, True])
+def test_check_lark_cli_fails_when_too_old_to_search(monkeypatch, deep):
+    """< 1.0.50 没有 --no-reactions，每轮搜索都会失败。"""
+    c = _lark_cli_check(monkeypatch, version="1.0.40", deep=deep)
+    assert c.status == "fail" and "1.0.40" in c.detail and "npm install" in c.fix
+
+
+@pytest.mark.parametrize("deep", [False, True])
+def test_check_lark_cli_warns_when_too_old_for_read_status(monkeypatch, deep):
+    """真实行为：未知命令加 --help 也返回 0，只能比版本号。"""
+    c = _lark_cli_check(monkeypatch, version="1.0.88", deep=deep)
+    assert c.status == "warn" and "已读" in c.detail and "npm install" in c.fix
+
+
+@pytest.mark.parametrize("version", ["1.0.89", "1.0.100", "2.0.0", "???"])
+def test_check_lark_cli_version_ok_or_unknown_not_misjudged(monkeypatch, version):
+    assert _lark_cli_check(monkeypatch, version=version).status == "ok"
+
+
+def test_check_lark_cli_deep_warns_on_missing_soft_scope(monkeypatch):
+    c = _lark_cli_check(monkeypatch, auth_check='{"granted": ["im:chat:read"]}')
+    assert c.status == "warn" and "已读" in c.detail and "免打扰" not in c.detail
+    assert "--scope im:message:readonly" in c.fix and "--profile cli_mine" in c.fix
+
+
+def test_check_lark_cli_deep_accepts_equivalent_scope(monkeypatch):
+    """免打扰查询接受多个等价权限，持有任一即可，不得误报。"""
+    c = _lark_cli_check(monkeypatch, auth_check='{"granted": ["im:chat:readonly", "im:message:readonly"]}')
+    assert c.status == "ok"
+
+
+def test_check_lark_cli_deep_unparseable_auth_check_not_misjudged(monkeypatch):
+    assert _lark_cli_check(monkeypatch, auth_check="???").status == "ok"
